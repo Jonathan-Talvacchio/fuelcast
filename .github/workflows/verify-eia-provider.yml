@@ -1,0 +1,40 @@
+name: Verify EIA provider
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/providers/**'
+      - 'scripts/fetch-data.mjs'
+      - 'scripts/test-eia-bulk.mjs'
+      - '.github/workflows/verify-eia-provider.yml'
+      - '.github/workflows/update-data.yml'
+
+# This workflow is read-only, including on draft PRs. It uses no API secrets
+# and cannot commit or deploy. Output is written to a temporary directory.
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - name: Run tests
+        run: node --test scripts/test-predict.mjs scripts/test-eia-bulk.mjs
+      - name: Live EIA bulk smoke test (no write or deploy)
+        env:
+          DATA_PROVIDER: eia
+          EIA_BULK_ONLY: '1'
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          cp data/prices.json data/verdict-history.json "$out/"
+          OUTPUT="$out/prices.json" HISTORY="$out/verdict-history.json" FEEDS_DIR="$out" node scripts/fetch-data.mjs
+          OUTPUT="$out/prices.json" node scripts/check-health.mjs

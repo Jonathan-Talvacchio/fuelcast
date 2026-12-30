@@ -5,6 +5,8 @@
 
 import { AREAS, GRADES } from '../../js/regions.js';
 import { extendWithFutures } from './futures.mjs';
+import { makeBulkGetter } from './eia-bulk.mjs';
+import { LIMITS } from '../../js/health.js';
 
 const BASE = 'https://api.eia.gov/v2';
 // The site uses ~13 weeks; 40 keeps `backtest.mjs --site-data` (26-report warm-up) working.
@@ -23,7 +25,9 @@ const WHOLESALE_SERIES = {
   ulsd: 'EER_EPD2DXL0_PF4_Y35NY_DPG',  // NY Harbor ultra-low-sulfur diesel spot, $/gal
 };
 
-async function eiaGet(route, params, apiKey) {
+class EiaUnavailableError extends Error {}
+
+async function eiaGet(route, params, apiKey, fetchImpl) {
   const rows = [];
   for (let offset = 0; ; offset += 5000) {
     const url = new URL(`${BASE}/${route}/data/`);
@@ -34,10 +38,21 @@ async function eiaGet(route, params, apiKey) {
     }
     url.searchParams.set('length', 5000);
     url.searchParams.set('offset', offset);
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`EIA ${route} HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    let res;
+    try {
+      res = await fetchImpl(url, { signal: AbortSignal.timeout(30_000) });
+    } catch {
+      // Never log a request URL or raw body: the API key is in the query.
+      throw new EiaUnavailableError(`EIA ${route}: network request failed or timed out`);
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      const message = `EIA ${route} HTTP ${res.status}`;
+      if (res.status === 403 || res.status === 429 || res.status >= 500) throw new EiaUnavailableError(message);
+      throw new Error(message);
+    }
     const json = await res.json();
-    if (json.error) throw new Error(`EIA ${route}: ${json.error}`);
+    if (json.error) throw new Error(`EIA ${route}: API returned an error`);
     const page = json.response && json.response.data;
     if (!Array.isArray(page)) throw new Error(`EIA ${route}: unexpected response shape`);
     rows.push(...page);
@@ -49,13 +64,36 @@ async function eiaGet(route, params, apiKey) {
 const num = v => (v === null || v === undefined || v === '' ? NaN : Number(v));
 const byDateAsc = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
 
-export async function fetchPrices({ apiKey }) {
+// Prefer the existing API. If the upstream service is unavailable, start
+// again from the official bulk dataset (no partial API/bulk mixing).
+// EIA_BULK_ONLY=1 is a deliberate read-only smoke-test/operational override.
+export async function fetchPrices({
+  apiKey, fetchImpl = fetch, bulkOnly = process.env.EIA_BULK_ONLY === '1',
+  bulkLoad, fillFutures = extendWithFutures, now = new Date(),
+}) {
+  if (!bulkOnly) {
+    try {
+      return await fetchFrom((route, params) => eiaGet(route, params, apiKey, fetchImpl), 'api', now, fillFutures);
+    } catch (error) {
+      if (!(error instanceof EiaUnavailableError)) throw error;
+      console.warn(`${error.message}; using EIA's official bulk downloads`);
+    }
+  }
+  const get = makeBulkGetter({
+    areaIds: Object.keys(AREAS), products: Object.values(GRADES).map(g => g.product),
+    outlookSeries: Object.values(OUTLOOK_SERIES).flatMap(Object.values),
+    wholesaleSeries: WHOLESALE_SERIES, fetchImpl, load: bulkLoad,
+  });
+  return fetchFrom(get, 'bulk', now, fillFutures);
+}
+
+async function fetchFrom(get, transport, now, fillFutures) {
   const areaIds = Object.keys(AREAS);
   const productToGrade = Object.fromEntries(Object.entries(GRADES).map(([g, x]) => [x.product, g]));
-  const start = new Date(Date.now() - (WEEKS_OF_HISTORY + 2) * 7 * 86400000).toISOString().slice(0, 10);
+  const start = new Date(now.getTime() - (WEEKS_OF_HISTORY + 2) * 7 * 86400000).toISOString().slice(0, 10);
 
   // 1. Weekly retail prices, every grade, every area, in one paginated call.
-  const weeklyRows = await eiaGet('petroleum/pri/gnd', {
+  const weeklyRows = await get('petroleum/pri/gnd', {
     frequency: 'weekly',
     'data[0]': 'value',
     'facets[product][]': Object.values(GRADES).map(g => g.product),
@@ -63,7 +101,7 @@ export async function fetchPrices({ apiKey }) {
     start,
     'sort[0][column]': 'period',
     'sort[0][direction]': 'asc',
-  }, apiKey);
+  });
 
   const areas = {};
   for (const id of areaIds) {
@@ -86,14 +124,14 @@ export async function fetchPrices({ apiKey }) {
 
   // 2. Monthly outlook (STEO), cents → dollars, keyed by outlook family then PADD.
   const allSeries = Object.values(OUTLOOK_SERIES).flatMap(m => Object.values(m));
-  const outlookRows = await eiaGet('steo', {
+  const outlookRows = await get('steo', {
     frequency: 'monthly',
     'data[0]': 'value',
     'facets[seriesId][]': allSeries,
-    start: shiftMonth(new Date().toISOString().slice(0, 7), -12),
+    start: shiftMonth(now.toISOString().slice(0, 7), -12),
     'sort[0][column]': 'period',
     'sort[0][direction]': 'asc',
-  }, apiKey);
+  });
   const seriesToKey = {};
   for (const [family, map] of Object.entries(OUTLOOK_SERIES)) {
     for (const [padd, sid] of Object.entries(map)) seriesToKey[sid] = [family, padd];
@@ -111,14 +149,14 @@ export async function fetchPrices({ apiKey }) {
   }
 
   // 3. Daily wholesale spot prices.
-  const spotRows = await eiaGet('petroleum/pri/spt', {
+  const spotRows = await get('petroleum/pri/spt', {
     frequency: 'daily',
     'data[0]': 'value',
     'facets[series][]': Object.values(WHOLESALE_SERIES),
-    start: new Date(Date.now() - (WHOLESALE_DAYS + 40) * 86400000).toISOString().slice(0, 10),
+    start: new Date(now.getTime() - (WHOLESALE_DAYS + 40) * 86400000).toISOString().slice(0, 10),
     'sort[0][column]': 'period',
     'sort[0][direction]': 'asc',
-  }, apiKey);
+  });
   const seriesToSpot = Object.fromEntries(Object.entries(WHOLESALE_SERIES).map(([k, s]) => [s, k]));
   const wholesale = Object.fromEntries(Object.keys(WHOLESALE_SERIES).map(k => [k, []]));
   for (const r of spotRows) {
@@ -128,27 +166,64 @@ export async function fetchPrices({ apiKey }) {
   }
   for (const k of Object.keys(wholesale)) wholesale[k].sort(byDateAsc);
   // EIA posts spot prices weekly; fill the days since from NYMEX futures.
-  const futures = await extendWithFutures(wholesale);
+  // The fallback may not publish a partial/stale snapshot just because its
+  // ZIP downloaded successfully. Check the existing coverage and freshness
+  // contract before extending wholesale with estimated futures prices.
+  if (transport === 'bulk') validateBulk(areas, outlook, wholesale, now);
+  const futures = await fillFutures(wholesale);
   for (const [k, f] of Object.entries(futures)) {
     console.log(`Wholesale: ${k} ${f.error ? `futures skipped (${f.symbol}: ${f.error})` : `+${f.added}d from ${f.symbol}`}`);
   }
   for (const k of Object.keys(wholesale)) wholesale[k] = wholesale[k].slice(-WHOLESALE_DAYS);
 
   return {
-    generatedAt: new Date().toISOString(),
+    generatedAt: now.toISOString(),
     source: {
       id: 'eia',
       name: 'U.S. Energy Information Administration',
       url: 'https://www.eia.gov/petroleum/gasdiesel/',
       cadence: 'weekly',
+      transport,
       futures,
-      note: 'Weekly retail prices for regular, midgrade and premium gasoline (all formulations) and on-highway diesel, posted Mondays. Outlook from the EIA Short-Term Energy Outlook. Wholesale from EIA daily spot prices, with the days since EIA posted them estimated from NYMEX futures.',
+      note: 'Weekly retail prices for regular, midgrade and premium gasoline (all formulations) and on-highway diesel, posted Mondays. Outlook from the EIA Short-Term Energy Outlook. Wholesale from EIA daily spot prices, with the days since EIA posted them estimated from NYMEX futures.' +
+        (transport === 'bulk' ? ' Retrieved from official EIA bulk files.' : ''),
     },
     grades: Object.fromEntries(Object.entries(GRADES).map(([g, x]) => [g, { name: x.name, lead: x.lead, outlook: x.outlook }])),
     areas,
     outlook,
     wholesale,
   };
+}
+
+// All 29 areas had the three gasoline grades in the last successful API
+// snapshot. Diesel is published for these 11 areas; other areas may fall back
+// to their PADD, as before (and may gain a series in the future).
+const DIESEL_AREAS = ['NUS', 'SCA', 'R1X', 'R1Y', 'R1Z', 'R10', 'R20', 'R30', 'R40', 'R50', 'R5XCA'];
+function validateBulk(areas, outlook, wholesale, now) {
+  const day = 86400000;
+  const fresh = (label, series, min, maxDays) => {
+    if (!Array.isArray(series) || series.length < min) throw new Error(`EIA bulk: missing/incomplete ${label}`);
+    if (series.some(p => !Number.isFinite(p.price) || p.price <= 0 ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(p.date) || !Number.isFinite(Date.parse(p.date)))) {
+      throw new Error(`EIA bulk: invalid ${label}`);
+    }
+    const age = (now.getTime() - Date.parse(series.at(-1).date)) / day;
+    if (age < 0 || age >= maxDays + 1) throw new Error(`EIA bulk: stale/future-dated ${label} (${series.at(-1).date})`);
+  };
+  for (const id of Object.keys(AREAS)) {
+    for (const grade of ['regular', 'midgrade', 'premium', ...(DIESEL_AREAS.includes(id) ? ['diesel'] : [])]) {
+      fresh(`${id}/${grade}`, areas[id].prices[grade]?.weekly, 8, LIMITS.retailDays);
+    }
+  }
+  for (const key of Object.keys(WHOLESALE_SERIES)) fresh(key, wholesale[key], 60, LIMITS.spotDays);
+  const nextMonth = shiftMonth(now.toISOString().slice(0, 7), 1);
+  for (const [family, series] of Object.entries(OUTLOOK_SERIES)) for (const padd of Object.keys(series)) {
+    const points = outlook[family]?.[padd];
+    if (!points?.length || points.at(-1).month < nextMonth ||
+        points.some(p => !/^\d{4}-\d{2}$/.test(p.month) || !Number.isFinite(p.price) || p.price <= 0)) {
+      throw new Error(`EIA bulk: missing/invalid outlook ${family}/${padd}`);
+    }
+  }
 }
 
 function shiftMonth(yyyyMm, delta) {
