@@ -27,12 +27,13 @@ jobs:
           node-version: 24
 
       - name: Run tests
-        run: node --test scripts/test-predict.mjs
+        run: node --test scripts/test-predict.mjs scripts/test-eia-bulk.mjs
 
       - name: Fetch latest prices
         env:
           EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
           DATA_PROVIDER: ${{ vars.DATA_PROVIDER || 'eia' }}
+          EIA_BULK_ONLY: ${{ vars.EIA_BULK_ONLY || '0' }}
         run: node scripts/fetch-data.mjs
 
       - name: Commit if changed

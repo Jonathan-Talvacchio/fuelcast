@@ -69,3 +69,43 @@ points; other grades are optional per area.
 
 Candidate sources when you're ready to spend money: CollectAPI gas prices (state-level,
 daily, small free tier), OPIS/GasBuddy commercial feeds (station-level).
+
+## EIA reliability fallback
+
+The default EIA provider still uses the API first. If EIA replies with
+HTTP 403, 429, or 5xx, or the request fails/times out, the provider starts
+a fresh fetch from the official
+[EIA bulk downloads](https://www.eia.gov/opendata/bulk-downloads.php).
+It streams the Petroleum and Short-Term Energy Outlook ZIP archives,
+retaining only the matching retail, spot, and outlook series. No EIA API
+key is needed for the downloadable archives. Normalization, NYMEX
+estimation, prediction, and output schema remain the same; the result
+records `source.transport` ("api" or "bulk").
+
+The fallback checks current coverage (all three gasoline grades across
+29 areas, the 11 published diesel areas, all three wholesale series and
+the regional/national outlooks), units, and freshness before publishing.
+If the alternate data is stale or incomplete, the update fails and
+the previous published snapshot stays in place. HTTP 400/401 do not
+automatically switch sources: inspect invalid requests or credentials.
+Errors avoid printing the API key or the raw API response.
+
+Set the Actions repository variable `EIA_BULK_ONLY=1` to deliberately use
+the official bulk data without requesting the API; remove or set it to
+`0` to restore the API-first behavior. A read-only smoke test (Ubuntu,
+Node 24 and `unzip`) can be run without publishing:
+
+```sh
+out="$(mktemp -d)"
+cp data/prices.json data/verdict-history.json "$out/"
+EIA_BULK_ONLY=1 OUTPUT="$out/prices.json" HISTORY="$out/verdict-history.json" FEEDS_DIR="$out" node scripts/fetch-data.mjs
+OUTPUT="$out/prices.json" node scripts/check-health.mjs
+rm -rf "$out"
+```
+
+Run `node --test scripts/test-predict.mjs scripts/test-eia-bulk.mjs` for
+the offline tests. The read-only Verify EIA provider PR workflow also
+runs a live bulk smoke test; it does not commit data or deploy the site.
+The bulk downloads are larger than the filtered API (roughly 60 MB
+compressed for the two files combined), so each archive is downloaded
+only once per refresh.

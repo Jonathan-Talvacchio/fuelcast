@@ -32,7 +32,9 @@ const siteUrl = process.env.SITE_URL || (process.env.GITHUB_REPOSITORY
 
 let apiKey = process.env.EIA_API_KEY;
 if (!apiKey) {
-  console.warn('EIA_API_KEY not set — using DEMO_KEY (fine for testing, rate-limited).');
+  if (providerName !== 'eia' || process.env.EIA_BULK_ONLY !== '1') {
+    console.warn('EIA_API_KEY not set — using DEMO_KEY (fine for testing, rate-limited).');
+  }
   apiKey = 'DEMO_KEY';
 }
 
